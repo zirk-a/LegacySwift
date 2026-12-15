@@ -1,0 +1,20 @@
+{
+  "version": "0.1",
+  "component": "LegacySwift",
+  "packages": [
+    {
+      "file": "LegacySwift-0.1-runtime-ios-armv7.tar.gz",
+      "bytes": 69122022,
+      "sha256": "44471f7142457f26c8651a8d354f56bd3eea6091e2b376da8a7a533b8e9b662a",
+      "configuration": {
+        "runtime": "Packages/LegacySwift-runtime-ios-armv7/LegacySwift-Runtime",
+        "link_tool": "Packages/LegacySwift/Tools/legacy-link-package.py"
+      }
+    },
+    {
+      "file": "LegacySwift-0.1-sources.tar.gz",
+      "bytes": 72893,
+      "sha256": "5cd1540b6ce11fba35fab16fbf19b8ed5fd08144c28b4d5b78916b2d41acee8a"
+    }
+  ]
+}

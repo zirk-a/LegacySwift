@@ -1,0 +1,10 @@
+# LegacySwift — iOS ARM64 host
+The two supplied Swift 5.6.3 frontends were tested on an iPhone SE running iOS 15.8.5, with ARM64 and ARMv7 object emission. The legacy frontend additionally emitted ARMv7 IR calling dispatch_retain and dispatch_release. These are compiler tests, not a complete IPA or OS compatibility certification.
+## Dependencies
+Use a compatible jailbroken ARM64 host, the iPhoneOS 15.5 SDK from a legitimate Xcode 13.4.1 installation and the ARMv7 import resources from the matching Swift 5.6.3 toolchain. The SDK and extra donor resources are not included in this archive. Run the supplied prepare-ios-armv7-resources.py on a Mac with --resource-dir pointing to usr/lib/swift of the matching toolchain and --output specifying a new tar.gz. Extract it into a writable resource directory on the iPhone. Preserve the API notes, Swift shims, platform modules and matching Clang headers. If clang/include is missing, link clang in that resource directory to the matching iOS toolchain's usr/lib/clang/13.0.0 (or usr/lib/swift/clang) if present.
+## ARMv7 compilation
+Set FRONTEND, SDK, RESOURCES and CACHE to the corresponding absolute local paths. For the legacy frontend, the tested argument set is:
+```sh
+"$FRONTEND" -enable-legacy-os-dispatch-rc -enable-objc-interop -Onone -parse-as-library -sdk "$SDK" -target armv7-apple-ios7.0 -resource-dir "$RESOURCES" -module-name LegacyProbe -target-sdk-version 15.5 -Xcc -DOS_OBJECT_USE_OBJC=1 -Xcc -DOS_OBJECT_HAVE_OBJC_SUPPORT=1 -Xcc -fapinotes-modules -module-cache-path "$CACHE" Probe.swift -emit-object -o Probe.o
+```
+Omit -enable-legacy-os-dispatch-rc for the standard frontend. For the native ARM64 test, use arm64-apple-ios15.0 and the frontend's own usr/lib/swift resource directory. If necessary, set DYLD_LIBRARY_PATH to the frontend toolchain's usr/lib, usr/lib/swift/iphoneos/arm64 and usr/lib/swift/iphoneos, followed by the host's legitimate library directories. Use a writable HOME and TMPDIR for the test. The iOS 5 compatibility runtime and standalone link/post-link tools are separate components; object emission does not itself produce an iOS 5 executable.

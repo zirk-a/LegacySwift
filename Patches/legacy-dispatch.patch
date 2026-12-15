@@ -1,0 +1,352 @@
+diff --git a/include/swift/AST/ReferenceCounting.h b/include/swift/AST/ReferenceCounting.h
+index 3eaf4a1a..7d0cdfc1 100644
+--- a/include/swift/AST/ReferenceCounting.h
++++ b/include/swift/AST/ReferenceCounting.h
+@@ -56,6 +56,12 @@ enum class ReferenceCounting : uint8_t {
+ 
+   /// The object uses ErrorType's reference counting entry points.
+   Error,
++
++  /// The object uses dispatch_retain/dispatch_release reference counting.
++  ///
++  /// This compatibility case preserves the ObjC object representation while
++  /// selecting legacy libdispatch reference-counting entry points in IRGen.
++  Dispatch,
+ };
+ 
+ } // end namespace swift
+diff --git a/include/swift/Basic/LangOptions.h b/include/swift/Basic/LangOptions.h
+index ddfa1405..ab3238ff 100644
+--- a/include/swift/Basic/LangOptions.h
++++ b/include/swift/Basic/LangOptions.h
+@@ -248,6 +248,9 @@ namespace swift {
+     /// configuration options.
+     bool EnableObjCInterop = true;
+ 
++  /// Use legacy libdispatch retain/release for imported OS_dispatch_* classes.
++  bool EnableLegacyOSDispatchRC = false;
++
+     /// Enable C++ interop code generation and build configuration
+     /// options. Disabled by default because there is no way to control the
+     /// language mode of clang on a per-header or even per-module basis. Also
+diff --git a/include/swift/Option/FrontendOptions.td b/include/swift/Option/FrontendOptions.td
+index dcae5256..f0d91e52 100644
+--- a/include/swift/Option/FrontendOptions.td
++++ b/include/swift/Option/FrontendOptions.td
+@@ -248,6 +248,10 @@ let Flags = [FrontendOption, NoDriverOption, HelpHidden, ModuleInterfaceOption]
+     Flag<["-"], "disable-objc-interop">,
+     HelpText<"Disable Objective-C interop code generation and config directives">;
+ 
++def enable_legacy_os_dispatch_rc : Flag<["-"], "enable-legacy-os-dispatch-rc">,
++  Flags<[FrontendOption, NoDriverOption, HelpHidden]>,
++  HelpText<"Use legacy libdispatch retain/release semantics for imported OS_dispatch_* classes">;
++
+   def enable_objc_attr_requires_foundation_module :
+     Flag<["-"], "enable-objc-attr-requires-foundation-module">,
+     HelpText<"Enable requiring uses of @objc to require importing the "
+diff --git a/include/swift/Runtime/RuntimeFunctions.def b/include/swift/Runtime/RuntimeFunctions.def
+index e6a8f9e0..ef2e17e8 100644
+--- a/include/swift/Runtime/RuntimeFunctions.def
++++ b/include/swift/Runtime/RuntimeFunctions.def
+@@ -1660,6 +1660,19 @@ FUNCTION(BlockRelease, _Block_release, C_CC, AlwaysAvailable,
+          ATTRS(NoUnwind),
+          EFFECT(Deallocating, RefCounting))
+ 
++// void dispatch_retain(void *object);
++FUNCTION(DispatchRetain, dispatch_retain, C_CC, AlwaysAvailable,
++         RETURNS(VoidTy),
++         ARGS(Int8PtrTy),
++         ATTRS(NoUnwind),
++         EFFECT(RefCounting))
++// void dispatch_release(void *object);
++FUNCTION(DispatchRelease, dispatch_release, C_CC, AlwaysAvailable,
++         RETURNS(VoidTy),
++         ARGS(Int8PtrTy),
++         ATTRS(NoUnwind),
++         EFFECT(Deallocating, RefCounting))
++
+ // void swift_deletedMethodError();
+ FUNCTION(DeletedMethodError, swift_deletedMethodError, C_CC, AlwaysAvailable,
+         RETURNS(VoidTy),
+diff --git a/lib/AST/Type.cpp b/lib/AST/Type.cpp
+index 45bf3a7a..c95ce270 100644
+--- a/lib/AST/Type.cpp
++++ b/lib/AST/Type.cpp
+@@ -46,6 +46,9 @@
+ #include <algorithm>
+ #include <functional>
+ #include <iterator>
++#include "clang/AST/DeclObjC.h"
++#include "clang/Basic/Module.h"
++
+ using namespace swift;
+ 
+ #define TYPE(Id, _) \
+@@ -5427,6 +5430,22 @@ bool UnownedStorageType::isLoadable(ResilienceExpansion resilience) const {
+ }
+ 
+ static ReferenceCounting getClassReferenceCounting(ClassDecl *theClass) {
++    if (theClass->getASTContext().LangOpts.EnableLegacyOSDispatchRC) {
++    auto clangNode = theClass->getClangNode();
++    if (auto *clangDecl = clangNode.getAsDecl()) {
++      if (auto *objcInterface =
++              dyn_cast<clang::ObjCInterfaceDecl>(clangDecl)) {
++        if (objcInterface->getName().startswith("OS_dispatch_")) {
++          if (auto *owningModule = objcInterface->getOwningModule()) {
++            auto *topLevelModule = owningModule->getTopLevelModule();
++            if (topLevelModule && topLevelModule->Name == "Dispatch")
++              return ReferenceCounting::Dispatch;
++          }
++        }
++      }
++    }
++  }
++
+   return (theClass->usesObjCObjectModel()
+           ? ReferenceCounting::ObjC
+           : ReferenceCounting::Native);
+diff --git a/lib/Frontend/CompilerInvocation.cpp b/lib/Frontend/CompilerInvocation.cpp
+index e25dcc6e..7fd6763f 100644
+--- a/lib/Frontend/CompilerInvocation.cpp
++++ b/lib/Frontend/CompilerInvocation.cpp
+@@ -733,6 +733,7 @@ static bool ParseLangArgs(LangOptions &Opts, ArgList &Args,
+   Opts.EnableObjCInterop =
+       Args.hasFlag(OPT_enable_objc_interop, OPT_disable_objc_interop,
+                    Target.isOSDarwin());
++  Opts.EnableLegacyOSDispatchRC |= Args.hasArg(OPT_enable_legacy_os_dispatch_rc);
+   Opts.EnableSILOpaqueValues |= Args.hasArg(OPT_enable_sil_opaque_values);
+ 
+   Opts.VerifyAllSubstitutionMaps |= Args.hasArg(OPT_verify_all_substitution_maps);
+diff --git a/lib/IRGen/GenClass.cpp b/lib/IRGen/GenClass.cpp
+index 7abb6fe6..67d8ff46 100644
+--- a/lib/IRGen/GenClass.cpp
++++ b/lib/IRGen/GenClass.cpp
+@@ -141,6 +141,7 @@ namespace {
+         addHeapHeader();
+         HeaderSize = CurSize;
+         break;
++      case ReferenceCounting::Dispatch:
+       case ReferenceCounting::ObjC:
+         // For ObjC-inheriting classes, we don't reliably know the size of the
+         // base class, but NSObject only has an `isa` pointer at most.
+@@ -244,7 +245,9 @@ namespace {
+           // Since we're not going to visit the superclass, make sure that we still
+           // set ClassHasObjCAncestry correctly.
+           if (superclassType.getASTType()->getReferenceCounting()
+-                == ReferenceCounting::ObjC) {
++                == ReferenceCounting::ObjC ||
++                superclassType.getASTType()->getReferenceCounting()
++                == ReferenceCounting::Dispatch) {
+             Options |= ClassMetadataFlags::ClassHasObjCAncestry;
+           }
+         } else {
+diff --git a/lib/IRGen/GenExistential.cpp b/lib/IRGen/GenExistential.cpp
+index 516eb991..7069c01a 100644
+--- a/lib/IRGen/GenExistential.cpp
++++ b/lib/IRGen/GenExistential.cpp
+@@ -727,7 +727,8 @@ namespace {
+                                       spareBits, align, IsNotPOD, IsFixedSize), \
+         Refcounting(refcounting), ValueType(valueTy), IsOptional(isOptional) { \
+       assert(refcounting == ReferenceCounting::Native || \
+-             refcounting == ReferenceCounting::Unknown); \
++             refcounting == ReferenceCounting::Unknown || \
++             refcounting == ReferenceCounting::Dispatch); \
+     } \
+     TypeLayoutEntry *buildTypeLayoutEntry(IRGenModule &IGM, \
+                                           SILType T) const override { \
+@@ -990,7 +991,8 @@ class ClassExistentialTypeInfo final
+       Refcounting(refcounting) {
+     assert(refcounting == ReferenceCounting::Native ||
+            refcounting == ReferenceCounting::Unknown ||
+-           refcounting == ReferenceCounting::ObjC);
++           refcounting == ReferenceCounting::ObjC ||
++           refcounting == ReferenceCounting::Dispatch);
+   }
+ 
+   TypeLayoutEntry *buildTypeLayoutEntry(IRGenModule &IGM,
+diff --git a/lib/IRGen/GenHeap.cpp b/lib/IRGen/GenHeap.cpp
+index 4f6a27b1..7526071b 100644
+--- a/lib/IRGen/GenHeap.cpp
++++ b/lib/IRGen/GenHeap.cpp
+@@ -583,6 +583,7 @@ unsigned IRGenModule::getReferenceStorageExtraInhabitantCount(
+       break;
+     return getHeapObjectExtraInhabitantCount(*this);
+   case ReferenceCounting::Block:
++  case ReferenceCounting::Dispatch:
+   case ReferenceCounting::ObjC:
+   case ReferenceCounting::Unknown:
+     break;
+@@ -612,6 +613,7 @@ SpareBitVector IRGenModule::getReferenceStorageSpareBits(
+       break;
+     return getHeapObjectSpareBits();
+   case ReferenceCounting::Block:
++  case ReferenceCounting::Dispatch:
+   case ReferenceCounting::ObjC:
+   case ReferenceCounting::Unknown:
+     break;
+@@ -641,6 +643,7 @@ APInt IRGenModule::getReferenceStorageExtraInhabitantValue(unsigned bits,
+       break;
+     return getHeapObjectFixedExtraInhabitantValue(*this, bits, index, 0);
+   case ReferenceCounting::Block:
++  case ReferenceCounting::Dispatch:
+   case ReferenceCounting::ObjC:
+   case ReferenceCounting::Unknown:
+     break;
+@@ -661,6 +664,7 @@ APInt IRGenModule::getReferenceStorageExtraInhabitantMask(
+   switch (style) {
+   case ReferenceCounting::Native:
+   case ReferenceCounting::Block:
++  case ReferenceCounting::Dispatch:
+   case ReferenceCounting::ObjC:
+   case ReferenceCounting::Unknown:
+     break;
+@@ -680,6 +684,7 @@ llvm::Value *IRGenFunction::getReferenceStorageExtraInhabitantIndex(Address src,
+       break;
+     return getHeapObjectExtraInhabitantIndex(*this, src);
+   case ReferenceCounting::Block:
++  case ReferenceCounting::Dispatch:
+   case ReferenceCounting::ObjC:
+   case ReferenceCounting::Unknown:
+     break;
+@@ -716,6 +721,7 @@ void IRGenFunction::storeReferenceStorageExtraInhabitant(llvm::Value *index,
+       break;
+     return storeHeapObjectExtraInhabitant(*this, index, dest);
+   case ReferenceCounting::Block:
++  case ReferenceCounting::Dispatch:
+   case ReferenceCounting::ObjC:
+   case ReferenceCounting::Unknown:
+     break;
+@@ -753,6 +759,7 @@ void IRGenFunction::storeReferenceStorageExtraInhabitant(llvm::Value *index,
+                                    IGM.getPointerAlignment(), \
+                                    std::move(spareBits), \
+                                    isOptional); \
++    case ReferenceCounting::Dispatch: \
+     case ReferenceCounting::ObjC: \
+     case ReferenceCounting::Block: \
+     case ReferenceCounting::Unknown: \
+@@ -1001,6 +1008,13 @@ void IRGenFunction::emitStrongRelease(llvm::Value *value,
+   switch (refcounting) {
+   case ReferenceCounting::Native:
+     return emitNativeStrongRelease(value, atomicity);
++  case ReferenceCounting::Dispatch: {
++    auto fn = IGM.getDispatchReleaseFn();
++    auto dispatchValue = Builder.CreateBitCast(value, IGM.Int8PtrTy);
++    auto call = Builder.CreateCall(fn, dispatchValue);
++    call->setDoesNotThrow();
++    return;
++  }
+   case ReferenceCounting::ObjC:
+     return emitObjCStrongRelease(value);
+   case ReferenceCounting::Block:
+@@ -1024,6 +1038,13 @@ void IRGenFunction::emitStrongRetain(llvm::Value *value,
+   case ReferenceCounting::Bridge:
+     emitBridgeStrongRetain(value, atomicity);
+     return;
++  case ReferenceCounting::Dispatch: {
++    auto fn = IGM.getDispatchRetainFn();
++    auto dispatchValue = Builder.CreateBitCast(value, IGM.Int8PtrTy);
++    auto call = Builder.CreateCall(fn, dispatchValue);
++    call->setDoesNotThrow();
++    return;
++  }
+   case ReferenceCounting::ObjC:
+     emitObjCStrongRetain(value);
+     return;
+@@ -1045,6 +1066,7 @@ llvm::Type *IRGenModule::getReferenceType(ReferenceCounting refcounting) {
+     return RefCountedPtrTy;
+   case ReferenceCounting::Bridge:
+     return BridgeObjectPtrTy;
++  case ReferenceCounting::Dispatch:
+   case ReferenceCounting::ObjC:
+     return ObjCPtrTy;
+   case ReferenceCounting::Block:
+@@ -1064,6 +1086,7 @@ RESULT IRGenFunction::emit##KIND(TYPE1 val1, TYPE2 val2,                       \
+   switch (style) {                                                             \
+   case ReferenceCounting::Native:                                              \
+     return emitNative##KIND(val1, val2);                                       \
++  case ReferenceCounting::Dispatch: \
+   case ReferenceCounting::ObjC:                                                \
+   case ReferenceCounting::Unknown:                                             \
+     return emitUnknown##KIND(val1, val2);                                      \
+@@ -1080,6 +1103,7 @@ RESULT IRGenFunction::emit##KIND(TYPE1 val1, ReferenceCounting style) {        \
+   switch (style) {                                                             \
+   case ReferenceCounting::Native:                                              \
+     return emitNative##KIND(val1);                                             \
++  case ReferenceCounting::Dispatch: \
+   case ReferenceCounting::ObjC:                                                \
+   case ReferenceCounting::Unknown:                                             \
+     return emitUnknown##KIND(val1);                                            \
+diff --git a/lib/IRGen/GenReflection.cpp b/lib/IRGen/GenReflection.cpp
+index 98ab5b6a..de03c898 100644
+--- a/lib/IRGen/GenReflection.cpp
++++ b/lib/IRGen/GenReflection.cpp
+@@ -750,7 +750,8 @@ private:
+     if (auto CD = dyn_cast<ClassDecl>(NTD)) {
+       auto type = CD->getDeclaredType()->getCanonicalType();
+       auto RC = type->getReferenceCounting();
+-      if (RC == ReferenceCounting::ObjC)
++      if (RC == ReferenceCounting::ObjC ||
++          RC == ReferenceCounting::Dispatch)
+         kind = FieldDescriptorKind::ObjCClass;
+       else
+         kind = FieldDescriptorKind::Class;
+diff --git a/lib/IRGen/GenType.cpp b/lib/IRGen/GenType.cpp
+index eecdaa44..13d6e869 100644
+--- a/lib/IRGen/GenType.cpp
++++ b/lib/IRGen/GenType.cpp
+@@ -1599,6 +1599,7 @@ IRGenModule::getReferenceObjectTypeInfo(ReferenceCounting refcounting) {
+     return getBridgeObjectTypeInfo();
+   case ReferenceCounting::Block:
+   case ReferenceCounting::Error:
++  case ReferenceCounting::Dispatch:
+   case ReferenceCounting::ObjC:
+     llvm_unreachable("not implemented");
+   }
+diff --git a/lib/IRGen/GenValueWitness.cpp b/lib/IRGen/GenValueWitness.cpp
+index 257b7692..0a30794c 100644
+--- a/lib/IRGen/GenValueWitness.cpp
++++ b/lib/IRGen/GenValueWitness.cpp
+@@ -1153,6 +1153,7 @@ getAddrOfKnownValueWitnessTable(IRGenModule &IGM, CanType type,
+     case ReferenceCounting::Native:
+       witnessSurrogate = C.TheNativeObjectType;
+       break;
++    case ReferenceCounting::Dispatch:
+     case ReferenceCounting::ObjC:
+     case ReferenceCounting::Block:
+     case ReferenceCounting::Unknown:
+diff --git a/lib/IRGen/HeapTypeInfo.h b/lib/IRGen/HeapTypeInfo.h
+index 1b6640c8..14fce786 100644
+--- a/lib/IRGen/HeapTypeInfo.h
++++ b/lib/IRGen/HeapTypeInfo.h
+@@ -88,6 +88,7 @@ public:
+     case ReferenceCounting::Native:
+       return IsaEncoding::Pointer;
+     // Use the ObjC runtime to access ObjC or mixed-heritage isas.
++    case ReferenceCounting::Dispatch:
+     case ReferenceCounting::ObjC:
+     case ReferenceCounting::Block:
+       return IsaEncoding::ObjC;
+diff --git a/lib/IRGen/IRGenModule.h b/lib/IRGen/IRGenModule.h
+index 6d7f6357..0e47682e 100644
+--- a/lib/IRGen/IRGenModule.h
++++ b/lib/IRGen/IRGenModule.h
+@@ -821,6 +821,7 @@ public:
+       return false;
+ 
+     case ReferenceCounting::Unknown:
++    case ReferenceCounting::Dispatch:
+     case ReferenceCounting::ObjC:
+     case ReferenceCounting::Block:
+       return true;
+diff --git a/lib/IRGen/MetadataRequest.cpp b/lib/IRGen/MetadataRequest.cpp
+index a7be0b9a..9afd6af6 100644
+--- a/lib/IRGen/MetadataRequest.cpp
++++ b/lib/IRGen/MetadataRequest.cpp
+@@ -3273,6 +3273,7 @@ namespace {
+       case ReferenceCounting::Native:
+         return emitFromValueWitnessTable(IGF.IGM.Context.TheNativeObjectType);
+ 
++      case ReferenceCounting::Dispatch:
+       case ReferenceCounting::ObjC:
+       case ReferenceCounting::Block:
+       case ReferenceCounting::Unknown:
